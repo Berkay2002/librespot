@@ -266,6 +266,9 @@ enum SpircCommand {
 }
 
 const CONTEXT_FETCH_THRESHOLD: usize = 2;
+// how many of the tracks after the current one the player prepares, so that skipping to
+// them starts without a round trip
+const PREFETCH_UPCOMING_TRACKS: usize = 2;
 
 // delay to update volume after a certain amount of time, instead on each update request
 const VOLUME_UPDATE_DELAY: Duration = Duration::from_millis(500);
@@ -306,6 +309,36 @@ pub struct PlaybackSnapshot {
 }
 
 impl PlaybackSnapshot {
+    /// Where the current track was when the session ended.
+    pub fn position_ms(&self) -> u32 {
+        self.position_ms
+    }
+
+    /// Whether the current track was playing, rather than paused, when the
+    /// session ended.
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// The same playback, picked up at `position_ms` and playing or paused as
+    /// given instead of where it stood when the session ended.
+    ///
+    /// The [`Player`] outlives its session: given to the next `Spirc` with
+    /// [`Player::set_session`], it keeps playing the track it had from what it
+    /// already fetched while the new session connects. Restoring the snapshot
+    /// as it was would take that track back to where the session ended;
+    /// restoring it at the position the player has reached carries on from
+    /// there.
+    pub fn at_position(&self, position_ms: u32, playing: bool) -> Self {
+        Self {
+            state: self.state.clone(),
+            pending: self.pending.clone(),
+            username: self.username.clone(),
+            position_ms,
+            playing,
+        }
+    }
+
     fn restore_into(
         &self,
         username: &str,
@@ -629,16 +662,21 @@ impl Spirc {
         Ok(self.commands.send(SpircCommand::Load(command))?)
     }
 
-    /// Adds a track, episode, album or playlist to the queue.
+    /// Adds a track, episode, local file, album or playlist to the queue.
     ///
     /// Does nothing if we are not the active device.
     ///
     /// For albums and playlists, all tracks/episodes are resolved and added to the queue.
+    /// A local file plays when [`PlayerConfig::local_file_directories`] holds it, as it
+    /// does in a context.
+    ///
+    /// [`PlayerConfig::local_file_directories`]: librespot_playback::config::PlayerConfig::local_file_directories
     pub fn add_to_queue(&self, uri: SpotifyUri) -> Result<(), Error> {
         if !matches!(
             uri,
             SpotifyUri::Track { .. }
                 | SpotifyUri::Episode { .. }
+                | SpotifyUri::Local { .. }
                 | SpotifyUri::Album { .. }
                 | SpotifyUri::Playlist { .. }
         ) {
@@ -2128,7 +2166,9 @@ impl SpircTask {
 
     async fn handle_add_to_queue(&mut self, uri: SpotifyUri) {
         let track_uris: Vec<String> = match uri {
-            SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => vec![uri.to_uri()],
+            SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } | SpotifyUri::Local { .. } => {
+                vec![uri.to_uri()]
+            }
             SpotifyUri::Album { .. } | SpotifyUri::Playlist { .. } => {
                 match self.session.spclient().get_context(&uri.to_uri()).await {
                     Ok(context) => context
@@ -2184,6 +2224,19 @@ impl SpircTask {
         }
 
         Ok(())
+    }
+
+    // Lets the player prepare the next tracks, so that a skip starts playing at once. Each
+    // call replaces the previous list, and the player keeps what it already has.
+    fn prefetch_upcoming_tracks(&self) {
+        let upcoming = if self.connect_state.is_active()
+            && !matches!(self.play_status, SpircPlayStatus::Stopped)
+        {
+            self.connect_state.upcoming_tracks(PREFETCH_UPCOMING_TRACKS)
+        } else {
+            Vec::new()
+        };
+        self.player.prefetch(upcoming);
     }
 
     fn handle_preload_next_track(&mut self) {
@@ -2430,6 +2483,7 @@ impl SpircTask {
     }
 
     async fn notify(&mut self) -> Result<(), Error> {
+        self.prefetch_upcoming_tracks();
         self.connect_state.set_status(&self.play_status);
 
         if self.connect_state.is_playing() {
@@ -2534,7 +2588,7 @@ mod recovery_tests {
             playing: false,
         };
         let mut state = ConnectState::new(Default::default(), &session);
-        let mut resolver = ContextResolver::new(session);
+        let mut resolver = ContextResolver::new(session.clone());
         assert!(
             snapshot
                 .restore_into("different", &mut state, &mut resolver)
@@ -2543,6 +2597,25 @@ mod recovery_tests {
         assert!(!state.repeat_context());
         assert!(resolver.pending().is_empty());
         snapshot
+            .restore_into("original", &mut state, &mut resolver)
+            .unwrap();
+        assert!(state.repeat_context());
+        assert_eq!(resolver.pending(), std::slice::from_ref(&pending));
+
+        let later = snapshot.at_position(150_000, true);
+        assert_eq!((later.position_ms(), later.is_playing()), (150_000, true));
+        assert_eq!(
+            (snapshot.position_ms(), snapshot.is_playing()),
+            (144_075, false)
+        );
+        let mut state = ConnectState::new(Default::default(), &session);
+        let mut resolver = ContextResolver::new(session);
+        assert!(
+            later
+                .restore_into("different", &mut state, &mut resolver)
+                .is_err()
+        );
+        later
             .restore_into("original", &mut state, &mut resolver)
             .unwrap();
         assert!(state.repeat_context());

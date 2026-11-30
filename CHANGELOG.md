@@ -7,11 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- [playback] Keep a cached file whose audio key Spotify refused, and stop the load with `AudioKeyUnavailable`, instead of removing the file as broken, downloading it again and asking for the refused key once more
+- [playback] Read each local file once per process, and again only when its size or modification time changes, instead of reading every file in `PlayerConfig::local_file_directories` each time a player is created; and read at most 2 MiB of a file past its leading tags, so a file whose audio can't be found, such as a video, is no longer searched to its end
+- [playback] Stop loading a track once the player no longer waits for it, such as after skipping past it, instead of finishing the load in the background
+- [core] Ask for audio keys one at a time and at least 200 ms apart, and after Spotify refuses one wait 3, then 5, then 10 seconds before asking for another, so a burst of requests no longer prolongs a run of refusals; `AudioKeyManager::request` asks again for a refused key up to three times
+- [playback] Resample stereo local files to 44.1 kHz, including the final audio frames, and clear the resampler history when seeking
+- [playback] Play local files with any channel count: mono plays on both sides and surround is mixed down to stereo, and the resampling filter lengthens with the rate ratio so 96 and 192 kHz files are rejected above 22 kHz as cleanly as 48 kHz ones
+- [connect] Picking a track in a list plays that track: an empty `track_uri` (or `track_uid`) sent next to the one that identifies the track is ignored, instead of failing to resolve and playing the first track of the context
+
 ### Added
 
+- [core] Add `AudioKeyManager::try_request`, which asks for a key once and not at all while the session waits after a refusal, and `AudioKeyManager::is_backing_off`; `AudioKeyError` gains a `BackingOff` variant (breaking)
+- [core] Add `SpClient::get_buddylist` and `SpClient::get_listening_activity` to read what the people the user follows are listening to
 - [core] Add `Cache::with_memory_credentials` to keep credentials in memory instead of a file, for applications that store them in their own protected store
 - [connect] Retain playback snapshots after an unexpected disconnect so clients can restore context, shuffle order, and queued tracks on a new session
+- [connect] Add `PlaybackSnapshot::at_position`, `position_ms` and `is_playing`, to restore a snapshot where a player kept across the reconnect has got to
 - [connect] Add method `add_to_queue` to `Spirc` to add tracks, episodes, albums and playlists to the queue
+- [connect] `Spirc::add_to_queue` also queues local files (`spotify:local:` URIs), which play from `PlayerConfig::local_file_directories` as they do in a context
 - [connect] Add method `clear_queue` to `Spirc` to remove all manually queued tracks
 - [core] Add method `get_playlist_range` to `SpClient` to fetch a window of a playlist's items with its header decorated on
 - [metadata] Add `Playlist::get_range` to fetch a window of a playlist's items without downloading the whole list
@@ -21,14 +35,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [playback] Add `normalisation_report` field to `PlayerConfig` to receive the normalisation factor of each track as it starts playing (breaking)
 - [examples] Obtain an access token via OAuth to establish a new session and retrieve the stored credentials
 - [playback] Add `AudioKeyUnavailable` player event, emitted when Spotify refuses the audio key of the track being loaded (breaking)
+- [playback] Make the `local_file` module public, and add `LocalFileLookup::iter`, `len` and `is_empty`, so applications can list the local files the player can play
+- [core] Add method `post_playlist_changes` to `SpClient` to add, remove or move playlist rows by index, as Spotify's own clients do; it sends the change once
+- [playback] Add `Player::prefetch` to fetch the metadata and first 128 KiB of upcoming tracks, and the audio key of the next one, so loading one of them starts playing without waiting for those in turn; `Spirc` prefetches the next two tracks. The key is not prefetched while the session backs off after a refused key
+- [audio] Add `AudioFileHead` and `AudioFile::open_with_head` to open a file from its first bytes fetched ahead of time
+- [core] Add `SpClient::get_collection_page` and `SpClient::write_collection` to read and change the user's collection sets, such as `playcontextbans`, the tracks hidden in a playlist
 
 ### Changed
 
 - [core] Leave access tokens, refresh tokens and credentials' auth data out of `Debug` output, and so out of trace logs
+- [core] An HTTP 409 Conflict answer is an `Aborted` error instead of `Unknown`
 - [core] Made `SpotifyId::to_base62`, `SpotifyId::to_base16`, `FileId::to_base16`, `SpotifyUri::to_id`, `SpotifyUri::to_uri` infallible (breaking)
 
 ### Fixed
 
+- [audio] Mark a download's first request as requested by its length rather than its end offset
 - [playback] Stop instead of skipping through the queue when Spotify refuses a track's audio key
 - [core] Reject an access-point handshake packet whose size is under four bytes or over 64 KiB, instead of panicking or allocating whatever size it names
 - [core] Pass on dealer messages that carry plain JSON, such as collection updates, instead of dropping them with a base64 warning

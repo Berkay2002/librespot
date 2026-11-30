@@ -1862,6 +1862,7 @@ async fn get_setup() -> Setup {
             normalisation_report: None,
             ditherer,
             position_update_interval: None,
+            transitions: None,
             local_file_directories,
         }
     };

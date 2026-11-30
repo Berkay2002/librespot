@@ -16,11 +16,13 @@ use crate::{
             ChallengeAnswer, ChallengeType, ClientTokenRequest, ClientTokenRequestType,
             ClientTokenResponse, ClientTokenResponseType,
         },
+        collection2v2::{CollectionItem, PageRequest, PageResponse, WriteRequest},
         connect::PutStateRequest,
         context::Context,
         extended_metadata::BatchedEntityRequest,
         extended_metadata::{BatchedExtensionResponse, EntityRequest, ExtensionQuery},
         extension_kind::ExtensionKind,
+        playlist4_external::ListChanges,
     },
     token::Token,
     util,
@@ -60,6 +62,7 @@ const NO_METRICS_AND_SALT: RequestOptions = RequestOptions {
     metrics: false,
     salt: false,
     base_url: None,
+    once: false,
 };
 
 #[derive(Debug, Error)]
@@ -94,6 +97,9 @@ pub struct RequestOptions {
     metrics: bool,
     salt: bool,
     base_url: Option<&'static str>,
+    /// Send the request once, whatever the strategy: a change that is not
+    /// idempotent could otherwise be applied twice when its answer is lost.
+    once: bool,
 }
 
 impl Default for RequestOptions {
@@ -102,6 +108,7 @@ impl Default for RequestOptions {
             metrics: true,
             salt: true,
             base_url: None,
+            once: false,
         }
     }
 }
@@ -520,7 +527,7 @@ impl SpClient {
 
             last_response = self.session().http_client().request_body(request).await;
 
-            if last_response.is_ok() {
+            if last_response.is_ok() || options.once {
                 return last_response;
             }
 
@@ -690,6 +697,31 @@ impl SpClient {
         self.request(&Method::GET, &endpoint, None, None).await
     }
 
+    /// Applies `changes` to a playlist, as Spotify's own clients edit one:
+    /// each `Op` adds, removes or moves rows by index, so a `Rem` of one row
+    /// removes that row alone, even where the list holds its item more than
+    /// once. The changes are based on `ListChanges::base_revision`; a playlist
+    /// changed since answers with an `Aborted` error (HTTP 409) rather than
+    /// apply them to other rows. The answer is a `SelectedListContent` with
+    /// the new revision.
+    ///
+    /// The request is sent once: resent after Spotify applied it but its answer
+    /// was lost, it would be applied twice.
+    pub async fn post_playlist_changes(
+        &self,
+        playlist_id: &SpotifyId,
+        changes: &ListChanges,
+    ) -> SpClientResult {
+        let endpoint = format!("/playlist/v2/playlist/{}/changes", playlist_id.to_base62());
+        let options = RequestOptions {
+            once: true,
+            ..Default::default()
+        };
+
+        self.request_with_protobuf_and_options(&Method::POST, &endpoint, None, changes, &options)
+            .await
+    }
+
     pub async fn get_user_profile(
         &self,
         username: &str,
@@ -785,8 +817,96 @@ impl SpClient {
             .await
     }
 
-    // TODO: Seen-in-the-wild but unimplemented endpoints
-    // - /presence-view/v1/buddylist
+    /// One page of one of the user's collection sets, such as `collection` for
+    /// Liked Songs and saved albums, `artist` for followed artists, or
+    /// `playcontextbans` for the tracks hidden in a playlist ("Hide in this
+    /// playlist" in Spotify's clients), whose items name the playlist in
+    /// `context_uri`. Pass the previous page's `next_page_token` for the next
+    /// page, or an empty one for the first. Spotify refuses a set it does not
+    /// know with an HTTP 403.
+    pub async fn get_collection_page(
+        &self,
+        set: &str,
+        pagination_token: &str,
+        limit: i32,
+    ) -> Result<PageResponse, Error> {
+        let request = PageRequest {
+            username: self.session().username(),
+            set: set.into(),
+            pagination_token: pagination_token.into(),
+            limit,
+            ..Default::default()
+        };
+        let body = request.write_to_bytes()?;
+        let response = self
+            .request(
+                &Method::POST,
+                "/collection/v2/paging",
+                Some(Self::collection_headers()),
+                Some(&body),
+            )
+            .await?;
+        Ok(PageResponse::parse_from_bytes(&response)?)
+    }
+
+    /// Adds `items` to one of the user's collection sets, or removes those
+    /// with `is_removed` set. A write names the state each item ends in, so
+    /// sending it again changes nothing.
+    pub async fn write_collection(&self, set: &str, items: Vec<CollectionItem>) -> SpClientResult {
+        let request = WriteRequest {
+            username: self.session().username(),
+            set: set.into(),
+            items,
+            ..Default::default()
+        };
+        let body = request.write_to_bytes()?;
+        self.request(
+            &Method::POST,
+            "/collection/v2/write",
+            Some(Self::collection_headers()),
+            Some(&body),
+        )
+        .await
+    }
+
+    fn collection_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_static("application/vnd.collection-v2.spotify.proto");
+        headers.insert(CONTENT_TYPE, value.clone());
+        headers.insert(ACCEPT, value);
+        headers
+    }
+
+    /// The people the user follows, each with the last track they finished
+    /// and where it played from, as JSON. This is the older friend activity
+    /// list of Spotify's desktop client.
+    pub async fn get_buddylist(&self) -> SpClientResult {
+        self.request_as_json(&Method::GET, "/presence-view/v1/buddylist", None, None)
+            .await
+    }
+
+    /// What the people the user follows are listening to, as JSON: up to
+    /// `limit` entries, each with the track, its context, a timestamp, and
+    /// whether it is playing right now. This is the feed behind the
+    /// listening activity panel of Spotify's current clients.
+    pub async fn get_listening_activity(&self, limit: u32) -> SpClientResult {
+        let body = serde_json::json!({ "unused": true, "resultLimit": limit }).to_string();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        // The feed answers 404 to a request carrying the default metrics
+        // and salt query parameters.
+        self.request_with_options(
+            &Method::POST,
+            "/listening-activity/v1/feed",
+            Some(headers),
+            Some(body.as_bytes()),
+            &NO_METRICS_AND_SALT,
+        )
+        .await
+    }
 
     pub async fn get_audio_storage(&self, file_id: &FileId) -> SpClientResult {
         let endpoint = format!(
@@ -999,5 +1119,46 @@ mod tests {
             playlist_range_endpoint(&id, 0, 0).ends_with("&from=0&length=0"),
             "the header alone"
         );
+    }
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use crate::protocol::collection2v2::{
+        CollectionItem, ItemData, ItemProvider, PageResponse, PlayContextBansItemData, item_data,
+    };
+    use protobuf::{Enum, Message};
+
+    /// A hidden track is the track and its playlist, with the provider in the
+    /// item data, as Spotify 1.3.4 writes it.
+    #[test]
+    fn a_play_context_ban_round_trips() {
+        let item = CollectionItem {
+            uri: "spotify:track:14XWXWv5FoCbFzLksawpEe".into(),
+            added_at: 1_792_000_000,
+            context_uri: Some("spotify:playlist:37i9dQZEVXcJZyENOWUFo7".into()),
+            item_data: protobuf::MessageField::some(ItemData {
+                data: Some(item_data::Data::PlayContextBansItemData(
+                    PlayContextBansItemData {
+                        item_provider: ItemProvider::PROVIDER_CONTEXT.into(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let page = PageResponse {
+            items: vec![item.clone()],
+            ..Default::default()
+        };
+        let bytes = page.write_to_bytes().unwrap();
+        let read = PageResponse::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(read.items, vec![item]);
+        let provider = match &read.items[0].item_data.data {
+            Some(item_data::Data::PlayContextBansItemData(data)) => data.item_provider.value(),
+            _ => -1,
+        };
+        assert_eq!(provider, ItemProvider::PROVIDER_CONTEXT.value());
     }
 }
